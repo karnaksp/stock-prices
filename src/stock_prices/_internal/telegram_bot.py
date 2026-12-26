@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import time
 from dataclasses import dataclass
@@ -2136,6 +2137,34 @@ def _slash_command_and_payload(text: str) -> tuple[str, str] | None:
     return command, parts[1] if len(parts) == 2 else ""
 
 
+def _resolve_bot_username(client: Any) -> str:
+    env_username = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@").lower()
+    if env_username:
+        return env_username
+    call = getattr(client, "call", None)
+    if not callable(call):
+        return ""
+    try:
+        me = call("getMe")
+    except Exception:
+        logging.warning("Failed to resolve Telegram bot username via getMe.", exc_info=True)
+        return ""
+    if isinstance(me, dict) and me.get("username"):
+        return str(me["username"]).strip().lstrip("@").lower()
+    return ""
+
+
+def _is_addressed_to_other_bot(text: str, own_username: str) -> bool:
+    normalized_own = own_username.strip().lstrip("@").lower()
+    if not normalized_own:
+        return False
+    parts = text.strip().split(maxsplit=1)
+    if not parts or not parts[0].startswith("/") or "@" not in parts[0]:
+        return False
+    target = parts[0].split("@", 1)[1].strip().lstrip("@").lower()
+    return bool(target) and target != normalized_own
+
+
 def _normalize_addressed_command(text: str) -> str:
     parts = text.split(maxsplit=1)
     if parts and parts[0].startswith("/") and "@" in parts[0]:
@@ -3581,6 +3610,9 @@ def handle_ticker_message(
 
 def run_telegram_bot(settings: TelegramBotSettings) -> None:
     client = TelegramClient(settings.token, settings.poll_timeout, group_topic_ids=settings.group_topic_ids)
+    bot_username = _resolve_bot_username(client)
+    if bot_username:
+        logging.info("Telegram bot username resolved: @%s", bot_username)
     configure_telegram_command_menu(client)
     configure_telegram_profile(client)
     configure_telegram_mini_app_menu_button(
@@ -3607,6 +3639,8 @@ def run_telegram_bot(settings: TelegramBotSettings) -> None:
                     extracted = _extract_text_message(update)
                     if extracted is not None:
                         chat_id, text = extracted
+                        if _is_addressed_to_other_bot(text, bot_username):
+                            continue
                         text = _normalize_addressed_command(text)
                         message = update["message"]
                         thread_id = message.get("message_thread_id") if message.get("is_topic_message") else None
@@ -3824,6 +3858,10 @@ def run_telegram_bot(settings: TelegramBotSettings) -> None:
                                         _shortcut_mode_and_text(line) is None and _unknown_slash_command(line)
                                         for line in batch_lines
                                     ):
+                                        chat_type = message["chat"].get("type")
+                                        is_private = chat_type == "private" if chat_type else chat_id > 0
+                                        if not is_private:
+                                            continue
                                         client.send_message(
                                             chat_id,
                                             "Команда не найдена. Посмотрите, что умеет бот, в разделе «Информация».",

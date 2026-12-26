@@ -5920,6 +5920,102 @@ def test_run_telegram_bot_routes_unknown_slash_to_information(monkeypatch, text)
     assert client.videos == []
 
 
+@pytest.mark.parametrize(
+    ("text", "own_username", "expected"),
+    [
+        ("/help@MarketMotionBot", "MarketMotionBot", False),
+        ("/help@marketmotionbot extra", "@MarketMotionBot", False),
+        ("/catalog@Ost_ap_bot", "MarketMotionBot", True),
+        ("/catalog@Ost_ap_bot args", "marketmotionbot", True),
+        ("/catalog", "MarketMotionBot", False),
+        ("SBER LKOH", "MarketMotionBot", False),
+        ("/catalog@Ost_ap_bot", "", False),
+    ],
+)
+def test_is_addressed_to_other_bot(text: str, own_username: str, expected: bool) -> None:
+    assert telegram_bot._is_addressed_to_other_bot(text, own_username) is expected
+
+
+def test_resolve_bot_username_env_and_fallbacks(monkeypatch) -> None:
+    class GetMeClient:
+        def call(self, method: str, **_kwargs):
+            return {"username": "MarketMotionBot"} if method == "getMe" else {}
+
+    class FailingClient:
+        def call(self, _method: str, **_kwargs):
+            raise RuntimeError("boom")
+
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "@CustomBot")
+    assert telegram_bot._resolve_bot_username(GetMeClient()) == "custombot"
+
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+    assert telegram_bot._resolve_bot_username(GetMeClient()) == "marketmotionbot"
+    assert telegram_bot._resolve_bot_username(FakeClient()) == ""
+    assert telegram_bot._resolve_bot_username(FailingClient()) == ""
+
+
+@pytest.mark.parametrize("text", ["/catalog@Ost_ap_bot", "/typo", "/typo SBER"])
+def test_run_telegram_bot_ignores_foreign_and_unknown_slash_in_group(monkeypatch, text: str) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+
+    class Client(FakeClient):
+        def call(self, method: str, **_kwargs):
+            return {"username": "MarketMotionBot"} if method == "getMe" else {}
+
+        def get_updates(self, **_kwargs):
+            return [{
+                "update_id": 1,
+                "message": {
+                    "chat": {"id": -100123, "type": "supergroup"},
+                    "is_topic_message": True,
+                    "message_thread_id": 42,
+                    "text": text,
+                },
+            }]
+
+    client = Client()
+    monkeypatch.setattr(telegram_bot, "TelegramClient", lambda *_args, **_kwargs: client)
+    settings = TelegramBotSettings(
+        "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1)),
+        once=True, group_topic_ids={-100123: 42},
+    )
+    telegram_bot.run_telegram_bot(settings)
+
+    assert client.messages == []
+    assert client.videos == []
+
+
+def test_run_telegram_bot_replies_to_own_addressed_command_in_group(monkeypatch) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+
+    class Client(FakeClient):
+        def call(self, method: str, **_kwargs):
+            return {"username": "MarketMotionBot"} if method == "getMe" else {}
+
+        def get_updates(self, **_kwargs):
+            return [{
+                "update_id": 1,
+                "message": {
+                    "chat": {"id": -100123, "type": "supergroup"},
+                    "is_topic_message": True,
+                    "message_thread_id": 42,
+                    "text": "/help@MarketMotionBot",
+                },
+            }]
+
+    client = Client()
+    monkeypatch.setattr(telegram_bot, "TelegramClient", lambda *_args, **_kwargs: client)
+    settings = TelegramBotSettings(
+        "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1)),
+        once=True, group_topic_ids={-100123: 42},
+    )
+    telegram_bot.run_telegram_bot(settings)
+
+    assert len(client.messages) == 1
+    assert client.messages[0][0] == -100123
+    assert client.message_thread_ids == [42]
+
+
 def test_queue_status_and_recent_materials_are_scoped_to_chat() -> None:
     settings = TelegramBotSettings(
         "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1)),
