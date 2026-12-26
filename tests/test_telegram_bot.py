@@ -6016,6 +6016,161 @@ def test_run_telegram_bot_replies_to_own_addressed_command_in_group(monkeypatch)
     assert client.message_thread_ids == [42]
 
 
+def test_resolve_bot_identity_uses_env_token_and_get_me(monkeypatch) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_ID", raising=False)
+
+    class TokenClient:
+        token = "7080111125:secret-placeholder"
+
+        def call(self, method: str, **_kwargs):
+            return {"id": 999, "username": "karnaksp_cicd_bot"} if method == "getMe" else {}
+
+    assert telegram_bot._resolve_bot_identity(TokenClient()) == (7080111125, "karnaksp_cicd_bot")
+
+    monkeypatch.setenv("TELEGRAM_BOT_ID", "42")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "@EnvBot")
+    assert telegram_bot._resolve_bot_identity(TokenClient()) == (42, "envbot")
+
+    monkeypatch.delenv("TELEGRAM_BOT_ID", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+
+    class GetMeOnlyClient:
+        def call(self, method: str, **_kwargs):
+            return {"id": 123456, "username": "OnlyGetMeBot"} if method == "getMe" else {}
+
+    assert telegram_bot._resolve_bot_identity(GetMeOnlyClient()) == (123456, "onlygetmebot")
+    assert telegram_bot._resolve_bot_identity(FakeClient()) == (None, "")
+
+
+def test_is_reply_to_own_bot() -> None:
+    msg_id_match = {"reply_to_message": {"from": {"id": 7080111125, "username": "other"}}}
+    msg_id_other = {"reply_to_message": {"from": {"id": 999, "username": "karnaksp_cicd_bot"}}}
+    msg_username_only = {"reply_to_message": {"from": {"username": "Karnaksp_CICD_Bot"}}}
+    msg_bool_id = {"reply_to_message": {"from": {"id": True, "username": "karnaksp_cicd_bot"}}}
+
+    assert telegram_bot._is_reply_to_own_bot(msg_id_match, 7080111125, "karnaksp_cicd_bot") is True
+    assert telegram_bot._is_reply_to_own_bot(msg_id_other, 7080111125, "karnaksp_cicd_bot") is False
+    assert telegram_bot._is_reply_to_own_bot(msg_username_only, 7080111125, "karnaksp_cicd_bot") is True
+    assert telegram_bot._is_reply_to_own_bot(msg_bool_id, 1, "karnaksp_cicd_bot") is True
+    assert telegram_bot._is_reply_to_own_bot({}, 7080111125, "karnaksp_cicd_bot") is False
+
+
+@pytest.mark.parametrize(
+    ("text", "own_username", "expected"),
+    [
+        ("@karnaksp_cicd_bot SBER LKOH shorts", "karnaksp_cicd_bot", ("SBER LKOH shorts", True)),
+        ("@Karnaksp_CICD_Bot, SBER LKOH", "karnaksp_cicd_bot", ("SBER LKOH", True)),
+        ("SBER LKOH @karnaksp_cicd_bot", "karnaksp_cicd_bot", ("SBER LKOH", True)),
+        ("@karnaksp_cicd_bot", "karnaksp_cicd_bot", ("", True)),
+        ("/help@karnaksp_cicd_bot", "karnaksp_cicd_bot", ("/help@karnaksp_cicd_bot", False)),
+        ("SBER LKOH @Ost_ap_bot", "karnaksp_cicd_bot", ("SBER LKOH @Ost_ap_bot", False)),
+        ("@karnaksp_cicd_bot SBER", "", ("@karnaksp_cicd_bot SBER", False)),
+    ],
+)
+def test_strip_own_bot_mention(text: str, own_username: str, expected: tuple[str, bool]) -> None:
+    assert telegram_bot._strip_own_bot_mention(text, own_username) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "reply_from"),
+    [
+        ("куда пропало 31ое", {"id": 111111, "username": "Ost_ap_bot", "is_bot": True}),
+        ("всем привет", None),
+        ("меню", None),
+        ("помощь", None),
+        ("SBER LKOH", None),
+        ("крутой график!", {"id": 7080111125, "username": "karnaksp_cicd_bot", "is_bot": True}),
+    ],
+)
+def test_run_telegram_bot_ignores_unaddressed_and_casual_group_messages(
+    monkeypatch, text: str, reply_from: dict | None,
+) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_ID", raising=False)
+
+    message: dict = {
+        "chat": {"id": -100123, "type": "supergroup"},
+        "is_topic_message": True,
+        "message_thread_id": 42,
+        "text": text,
+    }
+    if reply_from is not None:
+        message["reply_to_message"] = {"from": reply_from}
+
+    class Client(FakeClient):
+        def call(self, method: str, **_kwargs):
+            return {"id": 7080111125, "username": "karnaksp_cicd_bot"} if method == "getMe" else {}
+
+        def get_updates(self, **_kwargs):
+            return [{"update_id": 1, "message": message}]
+
+    client = Client()
+    monkeypatch.setattr(telegram_bot, "TelegramClient", lambda *_args, **_kwargs: client)
+    settings = TelegramBotSettings(
+        "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1)),
+        once=True, group_topic_ids={-100123: 42},
+    )
+    telegram_bot.run_telegram_bot(settings)
+
+    assert client.messages == []
+    assert client.videos == []
+
+
+@pytest.mark.parametrize(
+    ("text", "reply_to_self"),
+    [
+        ("SBER LKOH from=2020-01-01 to=2024-12-31 RUB close shorts gradient theme=default", True),
+        ("@karnaksp_cicd_bot SBER LKOH shorts", False),
+    ],
+)
+def test_run_telegram_bot_handles_valid_group_request_reply_and_mention(
+    monkeypatch, tmp_path: Path, text: str, reply_to_self: bool,
+) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_USERNAME", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_ID", raising=False)
+
+    message: dict = {
+        "chat": {"id": -100123, "type": "supergroup"},
+        "is_topic_message": True,
+        "message_thread_id": 42,
+        "text": text,
+    }
+    if reply_to_self:
+        message["reply_to_message"] = {
+            "from": {"id": 7080111125, "username": "karnaksp_cicd_bot", "is_bot": True},
+        }
+
+    class Client(FakeClient):
+        def call(self, method: str, **_kwargs):
+            return {"id": 7080111125, "username": "karnaksp_cicd_bot"} if method == "getMe" else {}
+
+        def get_updates(self, **_kwargs):
+            return [{"update_id": 81, "message": message}]
+
+    output_path = tmp_path / "group.mp4"
+    output_path.write_bytes(b"video")
+    client = Client()
+    captured_routes: list[dict[int, int] | None] = []
+
+    def make_client(*_args, **kwargs):
+        captured_routes.append(kwargs.get("group_topic_ids"))
+        return client
+
+    monkeypatch.setattr(telegram_bot, "TelegramClient", make_client)
+    monkeypatch.setattr(telegram_bot, "generate_video", lambda *_args, **_kwargs: output_path)
+    settings = TelegramBotSettings(
+        "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1), output_dir=tmp_path),
+        once=True, group_topic_ids={-100123: 42},
+    )
+    telegram_bot.run_telegram_bot(settings)
+
+    assert len(client.videos) == 1
+    assert client.videos[0][0] == -100123
+    assert client.videos[0][1] == output_path
+    assert captured_routes == [{-100123: 42}]
+
+
 def test_queue_status_and_recent_materials_are_scoped_to_chat() -> None:
     settings = TelegramBotSettings(
         "test", RenderSettings(start_date=date(2020, 1, 1), end_date=date(2021, 1, 1)),

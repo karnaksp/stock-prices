@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -2137,21 +2138,97 @@ def _slash_command_and_payload(text: str) -> tuple[str, str] | None:
     return command, parts[1] if len(parts) == 2 else ""
 
 
+def _resolve_bot_identity(client: Any) -> tuple[int | None, str]:
+    bot_id: int | None = None
+    env_id = os.environ.get("TELEGRAM_BOT_ID", "").strip()
+    if env_id.isdigit():
+        bot_id = int(env_id)
+    if bot_id is None:
+        token = getattr(client, "token", None)
+        if isinstance(token, str):
+            prefix, sep, _rest = token.partition(":")
+            if sep and prefix.isdigit():
+                bot_id = int(prefix)
+
+    username = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@").lower()
+    if bot_id is not None and username:
+        return bot_id, username
+
+    call = getattr(client, "call", None)
+    if not callable(call):
+        return bot_id, username
+    try:
+        me = call("getMe")
+    except Exception:
+        logging.warning("Failed to resolve Telegram bot identity via getMe.", exc_info=True)
+        return bot_id, username
+    if isinstance(me, dict):
+        if bot_id is None and isinstance(me.get("id"), int) and not isinstance(me.get("id"), bool):
+            bot_id = me["id"]
+        if not username and me.get("username"):
+            username = str(me["username"]).strip().lstrip("@").lower()
+    return bot_id, username
+
+
 def _resolve_bot_username(client: Any) -> str:
     env_username = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@").lower()
     if env_username:
         return env_username
-    call = getattr(client, "call", None)
-    if not callable(call):
-        return ""
-    try:
-        me = call("getMe")
-    except Exception:
-        logging.warning("Failed to resolve Telegram bot username via getMe.", exc_info=True)
-        return ""
-    if isinstance(me, dict) and me.get("username"):
-        return str(me["username"]).strip().lstrip("@").lower()
-    return ""
+    return _resolve_bot_identity(client)[1]
+
+
+def _is_private_chat(message: dict[str, Any], chat_id: int) -> bool:
+    chat_type = (message.get("chat") or {}).get("type")
+    return chat_type == "private" if chat_type else chat_id > 0
+
+
+def _is_reply_to_own_bot(message: dict[str, Any], bot_id: int | None, own_username: str) -> bool:
+    sender = (message.get("reply_to_message") or {}).get("from") or {}
+    if not isinstance(sender, dict):
+        return False
+    sender_id = sender.get("id")
+    if bot_id is not None and isinstance(sender_id, int) and not isinstance(sender_id, bool):
+        return sender_id == bot_id
+    normalized_own = own_username.strip().lstrip("@").lower()
+    sender_username = sender.get("username")
+    if not normalized_own or not isinstance(sender_username, str):
+        return False
+    return sender_username.strip().lstrip("@").lower() == normalized_own
+
+
+def _strip_own_bot_mention(text: str, own_username: str) -> tuple[str, bool]:
+    normalized_own = own_username.strip().lstrip("@").lower()
+    if not normalized_own:
+        return text, False
+    pattern = re.compile(rf"(?<!\S)@{re.escape(normalized_own)}[,:;]?(?=$|\s)", re.IGNORECASE)
+    if not pattern.search(text):
+        return text, False
+    cleaned = "\n".join(
+        line for line in (pattern.sub("", raw).strip() for raw in text.splitlines()) if line
+    ).strip()
+    return cleaned, True
+
+
+def _can_parse_video_request_lines(lines: list[str], settings: TelegramBotSettings) -> bool:
+    if not lines:
+        return False
+    for line in lines:
+        candidate = line
+        shortcut = _shortcut_mode_and_text(line)
+        if shortcut is not None:
+            if not shortcut[1]:
+                return False
+            candidate = shortcut[1]
+        try:
+            parse_telegram_video_request(
+                candidate,
+                settings.render,
+                settings.default_engine,
+                settings.default_market,
+            )
+        except ValueError:
+            return False
+    return True
 
 
 def _is_addressed_to_other_bot(text: str, own_username: str) -> bool:
@@ -3610,7 +3687,7 @@ def handle_ticker_message(
 
 def run_telegram_bot(settings: TelegramBotSettings) -> None:
     client = TelegramClient(settings.token, settings.poll_timeout, group_topic_ids=settings.group_topic_ids)
-    bot_username = _resolve_bot_username(client)
+    bot_id, bot_username = _resolve_bot_identity(client)
     if bot_username:
         logging.info("Telegram bot username resolved: @%s", bot_username)
     configure_telegram_command_menu(client)
@@ -3639,10 +3716,20 @@ def run_telegram_bot(settings: TelegramBotSettings) -> None:
                     extracted = _extract_text_message(update)
                     if extracted is not None:
                         chat_id, text = extracted
+                        message = update["message"]
+                        is_private = _is_private_chat(message, chat_id)
+                        has_web_app_data = bool(message.get("web_app_data"))
                         if _is_addressed_to_other_bot(text, bot_username):
                             continue
+                        raw_is_slash = text.lstrip().startswith("/")
+                        text, mentioned_own_bot = _strip_own_bot_mention(text, bot_username)
+                        if not is_private:
+                            is_reply_to_self = _is_reply_to_own_bot(message, bot_id, bot_username)
+                            if not (has_web_app_data or raw_is_slash or mentioned_own_bot or is_reply_to_self):
+                                continue
+                        if not text:
+                            continue
                         text = _normalize_addressed_command(text)
-                        message = update["message"]
                         thread_id = message.get("message_thread_id") if message.get("is_topic_message") else None
                         if settings.allowed_chat_ids and chat_id not in settings.allowed_chat_ids:
                             client.send_message(chat_id, ACCESS_DENIED, message_thread_id=thread_id)
@@ -3858,8 +3945,6 @@ def run_telegram_bot(settings: TelegramBotSettings) -> None:
                                         _shortcut_mode_and_text(line) is None and _unknown_slash_command(line)
                                         for line in batch_lines
                                     ):
-                                        chat_type = message["chat"].get("type")
-                                        is_private = chat_type == "private" if chat_type else chat_id > 0
                                         if not is_private:
                                             continue
                                         client.send_message(
@@ -3868,6 +3953,14 @@ def run_telegram_bot(settings: TelegramBotSettings) -> None:
                                             reply_markup={"inline_keyboard": [[INFO_BUTTON]]},
                                             message_thread_id=thread_id,
                                         )
+                                    elif (
+                                        not is_private
+                                        and not has_web_app_data
+                                        and not raw_is_slash
+                                        and not mentioned_own_bot
+                                        and not _can_parse_video_request_lines(batch_lines, settings)
+                                    ):
+                                        continue
                                     elif len(batch_lines) > 1:
                                         job_queue.enqueue_batch(chat_id, batch_lines, int(update["update_id"]))
                                     else:
